@@ -70,12 +70,12 @@ except Exception as e:
     st.error(f"구글 시트를 불러오는 중 오류가 발생했습니다: {e}")
     st.stop()
 
-# 인게임 캡처 이미지 전처리 함수 (명단 영역 자르기 + 흑백 반전 + 확대)
+# 어떤 기기 비율(아이패드 4:3 ~ 스마트폰 21:9)에서도 잘리지 않는 전처리 함수
 def preprocess_clan_screenshot(file):
     img = Image.open(file).convert("RGB")
     w, h = img.size
-    # 클랜원 명단 영역만 추출 (주변 메뉴 및 상세정보 창 제외)
-    cropped = img.crop((int(w * 0.24), int(h * 0.22), int(w * 0.65), int(h * 0.92)))
+    # 가로 범위를 넓게 잡아 기기 비율 차이로 닉네임이 잘리는 현상 방지
+    cropped = img.crop((int(w * 0.18), int(h * 0.21), int(w * 0.64), int(h * 0.92)))
     gray = ImageOps.grayscale(cropped)
     inverted = ImageOps.invert(gray)
     contrasted = ImageEnhance.Contrast(inverted).enhance(2.0)
@@ -101,6 +101,10 @@ with tab1:
         if st.button("🔍 명단 대조 시작", type="primary", use_container_width=True):
             with st.spinner("캡처 화면에서 닉네임만 골라내는 중입니다..."):
                 extracted_lines = []
+                ui_ignore = {
+                    "클랜원", "클랜장", "부클랜장", "직위 순", "직위순",
+                    "클랜원 검색", "클랜 정보", "클랜원 명단", "가입 신청 관리"
+                }
                 for file in uploaded_files:
                     processed_img = preprocess_clan_screenshot(file)
                     text = pytesseract.image_to_string(
@@ -108,18 +112,16 @@ with tab1:
                     )
                     for line in text.splitlines():
                         cleaned = line.strip()
-                        # 앞부분의 직위(클랜장/부클랜장/클랜원)와 레벨(Lv.숫자) 자동 제거
-                        cleaned = re.sub(r'^.{0,6}[Ll][Vv]\.?\s*\d+\s*', '', cleaned).strip()
+                        # 'Lv.숫자'를 기준점으로 삼아 그 앞의 직위/메뉴 글자를 모두 제거
+                        cleaned = re.sub(r'^.*?[Ll1][Vv][\.\,\:\s]*\d+\s*', '', cleaned).strip()
                         
-                        if cleaned in ["클랜원", "클랜장", "부클랜장", "직위 순", "직위순", "클랜원 검색"]:
+                        if cleaned in ui_ignore:
                             continue
-                        if re.fullmatch(r'[Ll][Vv]\.?\s*\d+', cleaned):
+                        if re.fullmatch(r'[Ll1][Vv][\.\,\:\s]*\d+', cleaned):
                             continue
-                        # 한글/영문/숫자가 1글자 이상 포함된 닉네임만 추출
                         if len(re.sub(r'[^가-힣a-zA-Z0-9]', '', cleaned)) >= 1:
                             extracted_lines.append(cleaned)
                 
-                # 여러 장 캡처 시 겹치는 닉네임 중복 제거
                 unique_lines = list(dict.fromkeys(extracted_lines))
                 st.session_state["ocr_result"] = "\n".join(unique_lines)
 
