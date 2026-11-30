@@ -166,7 +166,7 @@ with tab1:
         
         missing_in_game = []
         auto_corrected_logs = []
-        used_ocr_indices = set() # 이미 매칭된 인식 텍스트의 인덱스를 저장 (중복 방지)
+        used_ocr_indices = set()
 
         # 1. 시트 명단을 기준으로 캡처된 명단에서 일치하는 항목 찾기
         for _, row in df_members.iterrows():
@@ -219,7 +219,6 @@ with tab1:
             missing_in_game.append(f"**{nick}** ({row.get('전형', '-')})")
         
         # 2. 캡처에는 있는데 시트에는 없는 사람
-        # 시트 명단과 매칭되지 않고 남은(used_ocr_indices에 들어가지 않은) 인식 결과들만 추출
         unregistered_in_sheet = []
         for i, line in enumerate(ocr_lines):
             if i not in used_ocr_indices and clean_for_match(line):
@@ -250,37 +249,78 @@ with tab1:
                 for log in auto_corrected_logs:
                     st.write(f"- {log}")
 
-# --- TAB 2, TAB 3은 기존과 동일 ---
+# --- TAB 2: 명단 관리 ---
 with tab2:
     st.subheader(f"전체 클랜원 ({len(df_members)}명)")
-    action = st.radio("작업 선택", ["➕ 신규 가입", "✏️ 닉네임 변경", "➖ 탈퇴 처리"], horizontal=True)
+    action = st.radio(
+        "작업 선택",
+        ["➕ 신규 가입", "✏️ 닉네임 변경", "🔄 전형 변경", "➖ 탈퇴 처리"],
+        horizontal=True
+    )
+    
     if action == "➕ 신규 가입":
         with st.form("add_form", clear_on_submit=True):
             new_nick = st.text_input("신규 가입자 닉네임")
             new_type = st.selectbox("전형", ["친목", "기부", "아트", "간부"])
             if st.form_submit_button("명단에 추가", use_container_width=True):
                 nick_clean = new_nick.strip()
-                if nick_clean and nick_clean not in df_members["닉네임"].values:
+                if not nick_clean:
+                    st.warning("닉네임을 입력해 주세요.")
+                elif nick_clean in df_members["닉네임"].values:
+                    st.warning("이미 등록된 닉네임입니다.")
+                else:
                     member_ws.append_row([nick_clean, new_type])
                     history_ws.append_row([get_kst_now(), nick_clean, f"신규 가입 ({new_type})"])
                     st.success(f"'{nick_clean}' 등록 완료!")
                     st.rerun()
+                    
     elif action == "✏️ 닉네임 변경":
-        if not df_members.empty:
+        if df_members.empty:
+            st.info("등록된 인원이 없습니다.")
+        else:
             with st.form("edit_form", clear_on_submit=True):
                 old_nick = st.selectbox("변경 전 닉네임", df_members["닉네임"].tolist())
                 changed_nick = st.text_input("변경 후 새 닉네임")
                 if st.form_submit_button("닉네임 수정", use_container_width=True):
                     new_clean = changed_nick.strip()
-                    if new_clean:
+                    if not new_clean:
+                        st.warning("새 닉네임을 입력해 주세요.")
+                    else:
                         cell = member_ws.find(old_nick)
                         if cell:
                             member_ws.update_cell(cell.row, 1, new_clean)
                             history_ws.append_row([get_kst_now(), new_clean, f"닉변 ({old_nick} → {new_clean})"])
                             st.success(f"'{new_clean}'(으)로 변경 완료!")
                             st.rerun()
+
+    elif action == "🔄 전형 변경":
+        if df_members.empty:
+            st.info("등록된 인원이 없습니다.")
+        else:
+            nick_to_type = dict(zip(df_members["닉네임"], df_members["전형"]))
+            with st.form("type_form", clear_on_submit=True):
+                target_nick = st.selectbox(
+                    "전형을 변경할 클랜원",
+                    df_members["닉네임"].tolist(),
+                    format_func=lambda x: f"{x} (현재: {nick_to_type.get(x, '-')})"
+                )
+                new_type = st.selectbox("변경 후 새 전형", ["친목", "기부", "아트", "간부"])
+                if st.form_submit_button("전형 변경", use_container_width=True):
+                    old_type = nick_to_type.get(target_nick, "-")
+                    if old_type == new_type:
+                        st.warning(f"이미 '{new_type}' 전형입니다.")
+                    else:
+                        cell = member_ws.find(target_nick)
+                        if cell:
+                            member_ws.update_cell(cell.row, 2, new_type)
+                            history_ws.append_row([get_kst_now(), target_nick, f"전형 변경 ({old_type} → {new_type})"])
+                            st.success(f"'{target_nick}' 전형 변경 완료! ({old_type} → {new_type})")
+                            st.rerun()
+
     elif action == "➖ 탈퇴 처리":
-        if not df_members.empty:
+        if df_members.empty:
+            st.info("등록된 인원이 없습니다.")
+        else:
             with st.form("del_form", clear_on_submit=True):
                 del_nick = st.selectbox("탈퇴할 닉네임", df_members["닉네임"].tolist())
                 if st.form_submit_button("명단에서 삭제", use_container_width=True):
@@ -298,6 +338,7 @@ with tab2:
     else:
         st.dataframe(df_members[df_members["전형"] == filter_type], use_container_width=True, hide_index=True)
 
+# --- TAB 3: 변경 이력 ---
 with tab3:
     st.subheader("명단 변동 기록")
     raw_history = history_ws.get_all_values()
