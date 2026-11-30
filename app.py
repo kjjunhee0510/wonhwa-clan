@@ -71,84 +71,126 @@ except Exception as e:
     st.error(f"구글 시트를 불러오는 중 오류가 발생했습니다: {e}")
     st.stop()
 
-# 상하단 여백 보강 + 반토막 글자 자동 필터링 OCR 함수
+# 한 줄씩 닉네임 칸만 분리해 '띄어쓰기 없는 단일 단어(--psm 8)'로 직접 인식하는 함수
 def extract_nicks_from_screenshot(file):
     img = Image.open(file).convert("RGB")
     w, h = img.size
-    # 하단 '46/55명' 카운터를 피하도록 세로 범위 조정 (0.21 ~ 0.90)
-    cropped = img.crop((int(w * 0.15), int(h * 0.21), int(w * 0.72), int(h * 0.90)))
+    # 상단 재화·검색창, 좌측 메뉴, 우측 상세정보, 하단 인원수 제외
+    cropped = img.crop((int(w * 0.21), int(h * 0.22), int(w * 0.64), int(h * 0.91)))
     
+    # 3배 확대 후 얇은 획(섀 등)까지 살리면서 초록색 '클랜원'과 어두운 배경 제거
     upscaled = cropped.resize(
         (int(cropped.width * 3), int(cropped.height * 3)),
         Image.Resampling.LANCZOS
     )
     arr = np.array(upscaled)
-    is_white = (arr[:, :, 0] > 165) & (arr[:, :, 1] > 160) & (arr[:, :, 2] > 120)
+    r = arr[:, :, 0].astype(int)
+    g = arr[:, :, 1].astype(int)
+    b = arr[:, :, 2].astype(int)
+    is_white = (r > 135) & (g > 135) & (b > 130) & ((g - r) < 35)
     binary = np.where(is_white, 0, 255).astype(np.uint8)
-    clean_img = Image.fromarray(binary, mode="L")
     
-    # 테두리 글자 인식률 향상을 위해 사방에 40px 흰색 여백(패딩) 추가
-    padded_clean = ImageOps.expand(clean_img, border=40, fill=255)
+    padded_clean = ImageOps.expand(Image.fromarray(binary, mode="L"), border=30, fill=255)
+    bin_arr = np.array(padded_clean)
 
-    # 'Lv.숫자' 위치 추적 후 닉네임 칸만 분리
+    # 'Lv.숫자' 끝나는 위치를 찾고 그 오른쪽 빈 여백 이후의 닉네임 열만 분리
     lv_data = pytesseract.image_to_data(
         padded_clean, lang="eng", config="--psm 6", output_type=pytesseract.Output.DICT
     )
     lv_rights = []
-    for i, word in enumerate(lv_data["text"]):
-        if re.match(r'^[Ll1][Vv][\.\,\:]?\d*', word.strip()):
+    words = lv_data["text"]
+    for i, word in enumerate(words):
+        w_str = word.strip()
+        if re.match(r'^[Ll1][Vv][\.\,\:]?\d+$', w_str):
             lv_rights.append(lv_data["left"][i] + lv_data["width"][i])
+        elif re.match(r'^[Ll1][Vv][\.\,\:]?$', w_str):
+            if i + 1 < len(words) and re.match(r'^\d+$', words[i + 1].strip()):
+                lv_rights.append(lv_data["left"][i + 1] + lv_data["width"][i + 1])
+            else:
+                lv_rights.append(lv_data["left"][i] + lv_data["width"][i] + 35)
 
-    if len(lv_rights) >= 2:
-        lv_end_x = int(np.median(lv_rights))
-        nick_end_x = min(padded_clean.width, lv_end_x + int(padded_clean.height * 0.65))
-        if lv_end_x + 20 < nick_end_x:
-            target_img = padded_clean.crop((lv_end_x + 5, 0, nick_end_x, padded_clean.height))
-            target_img = ImageOps.expand(target_img, border=40, fill=255)
-        else:
-            target_img = padded_clean
+    col_ink = np.sum(bin_arr == 0, axis=0)
+    if lv_rights:
+        scan_x = int(np.median(lv_rights))
+        # Lv. 뒤의 빈 공간(ink == 0)이 나오는 지점까지 이동
+        while scan_x < bin_arr.shape[1] - 10 and col_ink[scan_x] > 2:
+            scan_x += 1
+        nick_start_x = max(0, scan_x - 2)
     else:
-        target_img = padded_clean
+        # Lv.를 못 찾은 경우에도 첫 번째 열(Lv.)과 두 번째 열(닉네임) 사이 빈 간격으로 분리
+        in_cluster = False
+        clusters = []
+        c_start = 0
+        for x in range(bin_arr.shape[1]):
+            if col_ink[x] > 2 and not in_cluster:
+                in_cluster = True
+                c_start = x
+            elif col_ink[x] <= 2 and in_cluster:
+                in_cluster = False
+                if x - c_start > 10:
+                    clusters.append((c_start, x))
+        nick_start_x = max(0, clusters[1][0] - 5) if len(clusters) >= 2 else 0
 
-    # 줄별 글자 높이를 함께 측정해 스크롤 경계에서 잘린 반토막 글자 걸러내기
-    ocr_data = pytesseract.image_to_data(
-        target_img, lang="kor+eng", config="--psm 6", output_type=pytesseract.Output.DICT
-    )
-    
-    lines_dict = {}
-    for i, word in enumerate(ocr_data["text"]):
-        w_text = word.strip()
-        if not w_text:
-            continue
-        line_key = (ocr_data["block_num"][i], ocr_data["par_num"][i], ocr_data["line_num"][i])
-        if line_key not in lines_dict:
-            lines_dict[line_key] = {"words": [], "heights": []}
-        lines_dict[line_key]["words"].append(w_text)
-        lines_dict[line_key]["heights"].append(ocr_data["height"][i])
-
-    ui_ignore = {
-        "클랜원", "클랜장", "부클랜장", "직위 순", "직위순",
-        "클랜원 검색", "클랜 정보", "클랜원 명단", "가입 신청 관리"
-    }
-    
-    candidates = []
-    for key in sorted(lines_dict.keys()):
-        raw_line = " ".join(lines_dict[key]["words"]).strip()
-        cleaned = re.sub(r'^.*?[Ll1][Vv][\.\,\:\s]*\d+\s*', '', raw_line).strip()
-        if not cleaned or cleaned in ui_ignore:
-            continue
-        if re.fullmatch(r'[Ll1][Vv][\.\,\:\s]*\d+', cleaned) or re.fullmatch(r'\d+\s*/\s*\d+\s*명?', cleaned):
-            continue
-        if len(re.sub(r'[^가-힣ㄱ-ㅎㅏ-ㅣa-zA-Z0-9]', '', cleaned)) >= 1:
-            line_h = float(np.median(lines_dict[key]["heights"]))
-            candidates.append((cleaned, line_h))
-
-    if not candidates:
+    nick_area = bin_arr[:, nick_start_x:]
+    if nick_area.shape[1] < 20:
         return []
 
-    # 정상 줄 글자 높이의 65% 미만인 줄(위아래로 반토막 난 닉네임)은 자동 제외
-    median_h = float(np.median([h for _, h in candidates]))
-    results = [text for text, h in candidates if h >= median_h * 0.65]
+    # 가로 픽셀 분포를 이용해 클랜원 1명씩 가로 줄 단위로 분리
+    row_has_ink = np.sum(nick_area == 0, axis=1) > 0
+    # 글자 위아래 점·기호(~ 등)가 끊어지지 않도록 세로 9px 연결
+    smoothed_rows = np.convolve(row_has_ink.astype(int), np.ones(9, dtype=int), mode="same") > 0
+
+    segments = []
+    in_seg = False
+    y_start = 0
+    for y, val in enumerate(smoothed_rows):
+        if val and not in_seg:
+            in_seg = True
+            y_start = y
+        elif not val and in_seg:
+            in_seg = False
+            segments.append((y_start, y))
+    if in_seg:
+        segments.append((y_start, len(smoothed_rows)))
+
+    ui_ignore = {"클랜원", "클랜장", "부클랜장", "직위순", "클랜원검색", "클랜정보", "클랜원명단"}
+    results = []
+    total_h = nick_area.shape[0]
+
+    for y0, y1 in segments:
+        seg_h = y1 - y0
+        # 15px 미만 먼지 노이즈 제외
+        if seg_h < 15:
+            continue
+        # 화면 맨 위/아래 스크롤 경계에 걸려 절반만 잘린 줄만 제외
+        if (y0 <= 32 or y1 >= total_h - 32) and seg_h < 34:
+            continue
+
+        row_strip = nick_area[max(0, y0 - 6):min(total_h, y1 + 6), :]
+        strip_col_ink = np.sum(row_strip == 0, axis=0)
+        xs = np.where(strip_col_ink > 0)[0]
+        if len(xs) == 0:
+            continue
+
+        word_crop = row_strip[:, max(0, xs[0] - 4):min(row_strip.shape[1], xs[-1] + 5)]
+        word_img = ImageOps.expand(Image.fromarray(word_crop, mode="L"), border=35, fill=255)
+
+        # --psm 8 (단일 단어 모드) + 공백 분할 차단을 통해 처음부터 띄어쓰기 없이 인식
+        raw_text = pytesseract.image_to_string(
+            word_img,
+            lang="kor+eng",
+            config="--psm 8 -c tosp_min_sane_kn_sp=100"
+        )
+        cleaned = "".join(raw_text.split())
+        cleaned = re.sub(r'^[Ll1][Vv][\.\,\:]?\d+', '', cleaned)
+
+        if not cleaned or cleaned in ui_ignore:
+            continue
+        if re.fullmatch(r'\d+/\d+명?', cleaned):
+            continue
+        if len(re.sub(r'[^가-힣ㄱ-ㅎㅏ-ㅣa-zA-Z0-9]', '', cleaned)) >= 1:
+            results.append(cleaned)
+
     return results
 
 # [5] 메인 메뉴 구성
@@ -157,7 +199,7 @@ tab1, tab2, tab3 = st.tabs(["📸 인원 점검", "📝 명단 관리", "📜 �
 # --- TAB 1: 캡처 이미지로 인원 대조 ---
 with tab1:
     st.subheader("인게임 캡처 명단 대조")
-    st.caption("인게임 클랜원 목록 캡처본을 모두 올려주세요. (위아래로 1~2명씩 겹치게 찍으면 가장 정확합니다)")
+    st.caption("인게임 클랜원 목록 캡처본을 모두 올려주세요. (여러 장 동시 선택 가능)")
     
     uploaded_files = st.file_uploader(
         "이미지 업로드", type=["png", "jpg", "jpeg"], accept_multiple_files=True
@@ -165,7 +207,7 @@ with tab1:
     
     if uploaded_files:
         if st.button("🔍 명단 대조 시작", type="primary", use_container_width=True):
-            with st.spinner("상하단 보정 및 닉네임 대조 중..."):
+            with st.spinner("닉네임을 한 줄씩 정밀 인식해 대조하는 중..."):
                 extracted_lines = []
                 for file in uploaded_files:
                     extracted_lines.extend(extract_nicks_from_screenshot(file))
@@ -182,16 +224,16 @@ with tab1:
         def clean_for_match(text):
             return re.sub(r'[^가-힣ㄱ-ㅎㅏ-ㅣa-zA-Z0-9]', '', text).lower()
 
-        ocr_lines = [line.strip() for line in edited_ocr.splitlines() if line.strip()]
+        ocr_lines = ["".join(line.split()) for line in edited_ocr.splitlines() if "".join(line.split())]
         ocr_lines_clean = [clean_for_match(line) for line in ocr_lines]
         
         used_ocr_indices = set()
         matched_member_indices = set()
         auto_corrected_logs = []
 
-        # [1단계] 완전 일치(공백/특수문자 제외 기준) 먼저 1:1 매칭
+        # [1단계] 완전 일치 먼저 1:1 매칭
         for m_idx, row in df_members.iterrows():
-            nick = row["닉네임"]
+            nick = "".join(row["닉네임"].split())
             nick_c = clean_for_match(nick)
             if not nick_c:
                 continue
@@ -201,16 +243,15 @@ with tab1:
                 if nick_c == line_c:
                     used_ocr_indices.add(o_idx)
                     matched_member_indices.add(m_idx)
-                    # 특수문자나 띄어쓰기만 살짝 다르게 읽힌 경우 기록
                     if ocr_lines[o_idx] != nick:
-                        auto_corrected_logs.append(f"`{ocr_lines[o_idx]}` → **{nick}** (기호/공백 보정)")
+                        auto_corrected_logs.append(f"`{ocr_lines[o_idx]}` → **{row['닉네임']}** (기호 보정)")
                     break
 
         # [2단계] 남은 인원끼리 유사도(오타 보정) 1:1 최적 매칭
         for m_idx, row in df_members.iterrows():
             if m_idx in matched_member_indices:
                 continue
-            nick = row["닉네임"]
+            nick = "".join(row["닉네임"].split())
             nick_c = clean_for_match(nick)
             if not nick_c:
                 continue
@@ -242,7 +283,7 @@ with tab1:
             if best_o_idx is not None:
                 used_ocr_indices.add(best_o_idx)
                 matched_member_indices.add(m_idx)
-                auto_corrected_logs.append(f"`{ocr_lines[best_o_idx]}` → **{nick}** ({best_reason})")
+                auto_corrected_logs.append(f"`{ocr_lines[best_o_idx]}` → **{row['닉네임']}** ({best_reason})")
 
         # [3단계] 최종 미매칭 결과 집계
         missing_in_game = []
@@ -276,7 +317,6 @@ with tab1:
             else:
                 st.success("미등록 인원 없음")
 
-        # 자동 오타 보정 내역 표시
         if auto_corrected_logs:
             with st.expander(f"✨ 자동 오타 보정 내역 ({len(auto_corrected_logs)}건) — 잘못 짝지어진 게 없는지 확인하세요", expanded=True):
                 for log in auto_corrected_logs:
