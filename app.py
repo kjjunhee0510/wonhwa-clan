@@ -2,9 +2,11 @@ import streamlit as st
 import gspread
 from google.oauth2.service_account import Credentials
 import pandas as pd
-from PIL import Image, ImageOps, ImageEnhance
+import numpy as np
+from PIL import Image
 import pytesseract
 from datetime import datetime, timezone, timedelta
+from difflib import SequenceMatcher
 import re
 
 # [1] 페이지 기본 설정 (모바일 최적화)
@@ -70,20 +72,59 @@ except Exception as e:
     st.error(f"구글 시트를 불러오는 중 오류가 발생했습니다: {e}")
     st.stop()
 
-# 어떤 기기 비율(아이패드 4:3 ~ 스마트폰 21:9)에서도 잘리지 않는 전처리 함수
-def preprocess_clan_screenshot(file):
+# 흰색 글자만 추출하고 'Lv.' 오른쪽 닉네임 영역만 자동 분리하는 함수
+def extract_nicks_from_screenshot(file):
     img = Image.open(file).convert("RGB")
     w, h = img.size
-    # 가로 범위를 넓게 잡아 기기 비율 차이로 닉네임이 잘리는 현상 방지
-    cropped = img.crop((int(w * 0.18), int(h * 0.21), int(w * 0.64), int(h * 0.92)))
-    gray = ImageOps.grayscale(cropped)
-    inverted = ImageOps.invert(gray)
-    contrasted = ImageEnhance.Contrast(inverted).enhance(2.0)
-    upscaled = contrasted.resize(
-        (int(contrasted.width * 2.5), int(contrasted.height * 2.5)),
+    # 상단 재화바·검색창·우측 상세정보 영역 제외
+    cropped = img.crop((int(w * 0.15), int(h * 0.21), int(w * 0.72), int(h * 0.93)))
+    
+    # 3배 확대 후 흰색 글자만 남기고 배경·가로줄·초록색 직위 글씨 완전 제거
+    upscaled = cropped.resize(
+        (int(cropped.width * 3), int(cropped.height * 3)),
         Image.Resampling.LANCZOS
     )
-    return upscaled
+    arr = np.array(upscaled)
+    is_white = (arr[:, :, 0] > 165) & (arr[:, :, 1] > 160) & (arr[:, :, 2] > 120)
+    binary = np.where(is_white, 0, 255).astype(np.uint8)
+    clean_img = Image.fromarray(binary, mode="L")
+
+    # 'Lv.숫자' 위치를 자동 추적해 그 오른쪽 닉네임 칸만 잘라내기 (기기 비율 무관)
+    data = pytesseract.image_to_data(
+        clean_img, lang="eng", config="--psm 6", output_type=pytesseract.Output.DICT
+    )
+    lv_rights = []
+    for i, word in enumerate(data["text"]):
+        if re.match(r'^[Ll1][Vv][\.\,\:]?\d*', word.strip()):
+            lv_rights.append(data["left"][i] + data["width"][i])
+
+    if len(lv_rights) >= 2:
+        lv_end_x = int(np.median(lv_rights))
+        nick_end_x = min(clean_img.width, lv_end_x + int(clean_img.height * 0.65))
+        if lv_end_x + 20 < nick_end_x:
+            target_img = clean_img.crop((lv_end_x + 5, 0, nick_end_x, clean_img.height))
+        else:
+            target_img = clean_img
+    else:
+        target_img = clean_img
+
+    text = pytesseract.image_to_string(target_img, lang="kor+eng", config="--psm 6")
+    ui_ignore = {
+        "클랜원", "클랜장", "부클랜장", "직위 순", "직위순",
+        "클랜원 검색", "클랜 정보", "클랜원 명단", "가입 신청 관리"
+    }
+    
+    results = []
+    for line in text.splitlines():
+        cleaned = line.strip()
+        cleaned = re.sub(r'^.*?[Ll1][Vv][\.\,\:\s]*\d+\s*', '', cleaned).strip()
+        if not cleaned or cleaned in ui_ignore:
+            continue
+        if re.fullmatch(r'[Ll1][Vv][\.\,\:\s]*\d+', cleaned):
+            continue
+        if len(re.sub(r'[^가-힣ㄱ-ㅎㅏ-ㅣa-zA-Z0-9]', '', cleaned)) >= 1:
+            results.append(cleaned)
+    return results
 
 # [5] 메인 메뉴 (3개 탭 구성)
 tab1, tab2, tab3 = st.tabs(["📸 인원 점검", "📝 명단 관리", "📜 변경 이력"])
@@ -99,28 +140,10 @@ with tab1:
     
     if uploaded_files:
         if st.button("🔍 명단 대조 시작", type="primary", use_container_width=True):
-            with st.spinner("캡처 화면에서 닉네임만 골라내는 중입니다..."):
+            with st.spinner("흰색 닉네임 글자만 추출해 대조하는 중입니다..."):
                 extracted_lines = []
-                ui_ignore = {
-                    "클랜원", "클랜장", "부클랜장", "직위 순", "직위순",
-                    "클랜원 검색", "클랜 정보", "클랜원 명단", "가입 신청 관리"
-                }
                 for file in uploaded_files:
-                    processed_img = preprocess_clan_screenshot(file)
-                    text = pytesseract.image_to_string(
-                        processed_img, lang="kor+eng", config="--psm 6"
-                    )
-                    for line in text.splitlines():
-                        cleaned = line.strip()
-                        # 'Lv.숫자'를 기준점으로 삼아 그 앞의 직위/메뉴 글자를 모두 제거
-                        cleaned = re.sub(r'^.*?[Ll1][Vv][\.\,\:\s]*\d+\s*', '', cleaned).strip()
-                        
-                        if cleaned in ui_ignore:
-                            continue
-                        if re.fullmatch(r'[Ll1][Vv][\.\,\:\s]*\d+', cleaned):
-                            continue
-                        if len(re.sub(r'[^가-힣a-zA-Z0-9]', '', cleaned)) >= 1:
-                            extracted_lines.append(cleaned)
+                    extracted_lines.extend(extract_nicks_from_screenshot(file))
                 
                 unique_lines = list(dict.fromkeys(extracted_lines))
                 st.session_state["ocr_result"] = "\n".join(unique_lines)
@@ -132,24 +155,44 @@ with tab1:
             )
 
         def clean_for_match(text):
-            return re.sub(r'[^가-힣a-zA-Z0-9]', '', text)
+            return re.sub(r'[^가-힣ㄱ-ㅎㅏ-ㅣa-zA-Z0-9]', '', text).lower()
 
         ocr_no_space = clean_for_match(edited_ocr)
         ocr_lines = [line.strip() for line in edited_ocr.splitlines() if line.strip()]
+        ocr_lines_clean = [clean_for_match(line) for line in ocr_lines]
         known_nicks = df_members["닉네임"].tolist()
+        known_nicks_clean = [clean_for_match(n) for n in known_nicks]
         
-        # 1. 시트에는 있는데 캡처에는 없는 사람
+        # 1. 시트에는 있는데 캡처에는 없는 사람 (1글자 오타 자동 허용)
         missing_in_game = []
         for _, row in df_members.iterrows():
             nick = row["닉네임"]
-            if clean_for_match(nick) not in ocr_no_space:
+            nick_c = clean_for_match(nick)
+            if not nick_c:
+                continue
+            
+            exact_found = nick_c in ocr_no_space
+            fuzzy_found = False
+            if not exact_found and len(nick_c) >= 3:
+                for line_c in ocr_lines_clean:
+                    if SequenceMatcher(None, nick_c, line_c).ratio() >= 0.72:
+                        fuzzy_found = True
+                        break
+            
+            if not exact_found and not fuzzy_found:
                 missing_in_game.append(f"**{nick}** ({row.get('전형', '-')})")
         
         # 2. 캡처에는 있는데 시트에는 없는 사람
         unregistered_in_sheet = []
-        for line in ocr_lines:
-            line_clean = clean_for_match(line)
-            if line_clean and not any(clean_for_match(nick) == line_clean for nick in known_nicks):
+        for line, line_c in zip(ocr_lines, ocr_lines_clean):
+            if not line_c:
+                continue
+            matched = False
+            for nick_c in known_nicks_clean:
+                if nick_c == line_c or (len(nick_c) >= 3 and SequenceMatcher(None, nick_c, line_c).ratio() >= 0.72):
+                    matched = True
+                    break
+            if not matched:
                 unregistered_in_sheet.append(line)
 
         st.divider()
