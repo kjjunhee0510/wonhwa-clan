@@ -3,7 +3,7 @@ import gspread
 from google.oauth2.service_account import Credentials
 import pandas as pd
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image
 import pytesseract
 from datetime import datetime, timezone, timedelta
 from difflib import SequenceMatcher
@@ -71,96 +71,61 @@ except Exception as e:
     st.error(f"구글 시트를 불러오는 중 오류가 발생했습니다: {e}")
     st.stop()
 
-# [안정적인 버전] 띄어쓰기 압착 및 위아래 경계선 글자 완전 배제 적용
+# 인게임 캡처 이미지 전처리 (흰색 글자만 남기기)
 def extract_nicks_from_screenshot(file):
     img = Image.open(file).convert("RGB")
     w, h = img.size
-    
-    # 안정적으로 인식되던 기존 비율 (하단 인원수 제외)
-    cropped = img.crop((int(w * 0.15), int(h * 0.21), int(w * 0.72), int(h * 0.90)))
+    cropped = img.crop((int(w * 0.15), int(h * 0.21), int(w * 0.72), int(h * 0.93)))
     
     upscaled = cropped.resize(
         (int(cropped.width * 3), int(cropped.height * 3)),
         Image.Resampling.LANCZOS
     )
     arr = np.array(upscaled)
-    
-    # 안정적으로 인식되던 색상 필터
     is_white = (arr[:, :, 0] > 165) & (arr[:, :, 1] > 160) & (arr[:, :, 2] > 120)
     binary = np.where(is_white, 0, 255).astype(np.uint8)
     clean_img = Image.fromarray(binary, mode="L")
-    
-    padded_clean = ImageOps.expand(clean_img, border=40, fill=255)
 
-    # 1. Lv. 위치 찾기
-    lv_data = pytesseract.image_to_data(
-        padded_clean, lang="eng", config="--psm 6", output_type=pytesseract.Output.DICT
+    data = pytesseract.image_to_data(
+        clean_img, lang="eng", config="--psm 6", output_type=pytesseract.Output.DICT
     )
     lv_rights = []
-    for i, word in enumerate(lv_data["text"]):
+    for i, word in enumerate(data["text"]):
         if re.match(r'^[Ll1][Vv][\.\,\:]?\d*', word.strip()):
-            lv_rights.append(lv_data["left"][i] + lv_data["width"][i])
+            lv_rights.append(data["left"][i] + data["width"][i])
 
     if len(lv_rights) >= 2:
         lv_end_x = int(np.median(lv_rights))
-        nick_end_x = min(padded_clean.width, lv_end_x + int(padded_clean.height * 0.65))
+        nick_end_x = min(clean_img.width, lv_end_x + int(clean_img.height * 0.65))
         if lv_end_x + 20 < nick_end_x:
-            target_img = padded_clean.crop((lv_end_x + 5, 0, nick_end_x, padded_clean.height))
-            target_img = ImageOps.expand(target_img, border=40, fill=255)
+            target_img = clean_img.crop((lv_end_x + 5, 0, nick_end_x, clean_img.height))
         else:
-            target_img = padded_clean
+            target_img = clean_img
     else:
-        target_img = padded_clean
+        target_img = clean_img
 
-    # 2. 닉네임 구역 텍스트 정밀 추출 (위치 좌표 포함)
-    ocr_data = pytesseract.image_to_data(
-        target_img, lang="kor+eng", config="--psm 6", output_type=pytesseract.Output.DICT
-    )
-    
-    lines_dict = {}
-    img_h = target_img.height
-
-    for i, word in enumerate(ocr_data["text"]):
-        w_text = word.strip()
-        if not w_text:
-            continue
-        
-        top = ocr_data["top"][i]
-        height = ocr_data["height"][i]
-        
-        # [핵심 1] 위/아래 경계선에 걸친 글자(스크롤 반토막)는 좌표값으로 아예 무시
-        if top < 50 or (top + height) > (img_h - 50):
-            continue
-            
-        line_key = (ocr_data["block_num"][i], ocr_data["par_num"][i], ocr_data["line_num"][i])
-        if line_key not in lines_dict:
-            lines_dict[line_key] = []
-        lines_dict[line_key].append(w_text)
-
+    text = pytesseract.image_to_string(target_img, lang="kor+eng", config="--psm 6")
     ui_ignore = {
-        "클랜원", "클랜장", "부클랜장", "직위순",
-        "클랜원검색", "클랜정보", "클랜원명단", "가입신청관리"
+        "클랜원", "클랜장", "부클랜장", "직위 순", "직위순",
+        "클랜원 검색", "클랜 정보", "클랜원 명단", "가입 신청 관리"
     }
     
     results = []
-    for key in sorted(lines_dict.keys()):
-        # [핵심 2] 같은 줄에 있는 단어는 무조건 띄어쓰기 없이 합체! ('료' + '봄' = '료봄')
-        raw_line = "".join(lines_dict[key]).strip()
-        cleaned = re.sub(r'^.*?[Ll1][Vv][\.\,\:\s]*\d+', '', raw_line).strip()
-        
+    for line in text.splitlines():
+        cleaned = line.strip()
+        cleaned = re.sub(r'^.*?[Ll1][Vv][\.\,\:\s]*\d+\s*', '', cleaned).strip()
         if not cleaned or cleaned in ui_ignore:
             continue
-        if re.fullmatch(r'\d+/\d+명?', cleaned):
+        if re.fullmatch(r'[Ll1][Vv][\.\,\:\s]*\d+', cleaned):
             continue
         if len(re.sub(r'[^가-힣ㄱ-ㅎㅏ-ㅣa-zA-Z0-9]', '', cleaned)) >= 1:
             results.append(cleaned)
-
     return results
 
 # [5] 메인 메뉴 구성
 tab1, tab2, tab3 = st.tabs(["📸 인원 점검", "📝 명단 관리", "📜 변경 이력"])
 
-# --- TAB 1: 캡처 이미지로 인원 대조 ---
+# --- TAB 1: 캡처 이미지로 인원 대조 (강력한 오타 보정) ---
 with tab1:
     st.subheader("인게임 캡처 명단 대조")
     st.caption("인게임 클랜원 목록 캡처본을 모두 올려주세요. (여러 장 동시 선택 가능)")
@@ -171,7 +136,7 @@ with tab1:
     
     if uploaded_files:
         if st.button("🔍 명단 대조 시작", type="primary", use_container_width=True):
-            with st.spinner("명단 인식 및 오타 자동 보정 중..."):
+            with st.spinner("닉네임 대조 중... (오타 자동 보정 적용)"):
                 extracted_lines = []
                 for file in uploaded_files:
                     extracted_lines.extend(extract_nicks_from_screenshot(file))
@@ -188,73 +153,103 @@ with tab1:
         def clean_for_match(text):
             return re.sub(r'[^가-힣ㄱ-ㅎㅏ-ㅣa-zA-Z0-9]', '', text).lower()
 
+        ocr_no_space = clean_for_match(edited_ocr)
         ocr_lines = [line.strip() for line in edited_ocr.splitlines() if line.strip()]
         ocr_lines_clean = [clean_for_match(line) for line in ocr_lines]
+        known_nicks = df_members["닉네임"].tolist()
+        known_nicks_clean = [clean_for_match(n) for n in known_nicks]
         
-        used_ocr_indices = set()
-        matched_member_indices = set()
+        # 1. 시트에는 있는데 캡처에는 없는 사람 (오타 허용률 대폭 상향)
+        missing_in_game = []
         auto_corrected_logs = []
 
-        for m_idx, row in df_members.iterrows():
+        for _, row in df_members.iterrows():
             nick = row["닉네임"]
             nick_c = clean_for_match(nick)
-            if not nick_c: continue
-            for o_idx, line_c in enumerate(ocr_lines_clean):
-                if o_idx in used_ocr_indices or not line_c: continue
-                if nick_c == line_c:
-                    used_ocr_indices.add(o_idx)
-                    matched_member_indices.add(m_idx)
-                    break
-
-        for m_idx, row in df_members.iterrows():
-            if m_idx in matched_member_indices: continue
-            nick = row["닉네임"]
-            nick_c = clean_for_match(nick)
-            if not nick_c: continue
-
-            best_o_idx, best_score, best_reason = None, 0.0, ""
-
-            for o_idx, line_c in enumerate(ocr_lines_clean):
-                if o_idx in used_ocr_indices or not line_c: continue
-                if (len(nick_c) >= 2 and len(line_c) >= 2) and (nick_c in line_c or line_c in nick_c):
-                    score, reason = 0.85, "부분 일치 보정"
-                else:
-                    ratio = SequenceMatcher(None, nick_c, line_c).ratio()
-                    if ratio >= (0.5 if len(nick_c) <= 2 else 0.6):
-                        score, reason = ratio, f"유사도 {int(ratio * 100)}%"
-                    else:
+            if not nick_c:
+                continue
+            
+            exact_found = nick_c in ocr_no_space
+            fuzzy_found = False
+            
+            if exact_found:
+                # 띄어쓰기만 다르게 읽힌 경우(line_c == nick_c)는 보정 내역에서 제외
+                if not any(line_c == nick_c for line_c in ocr_lines_clean):
+                    for line, line_c in zip(ocr_lines, ocr_lines_clean):
+                        if line_c and (nick_c in line_c or line_c in nick_c):
+                            auto_corrected_logs.append(f"`{line}` → **{nick}**")
+                            break
+            else:
+                best_line = None
+                best_score = 0.0
+                for line, line_c in zip(ocr_lines, ocr_lines_clean):
+                    if not line_c:
                         continue
+                    # 완전히 포함되어 있는 경우 (예: 특수문자 누락 등)
+                    if nick_c in line_c or line_c in nick_c:
+                        fuzzy_found = True
+                        if 1.0 > best_score:
+                            best_score = 1.0
+                            best_line = line
+                    else:
+                        # 유사도 검사 (2글자는 50%, 3글자 이상은 60%만 일치해도 통과)
+                        ratio = SequenceMatcher(None, nick_c, line_c).ratio()
+                        if (len(nick_c) <= 2 and ratio >= 0.5) or (len(nick_c) >= 3 and ratio >= 0.6):
+                            fuzzy_found = True
+                            if ratio > best_score:
+                                best_score = ratio
+                                best_line = line
 
-                if score > best_score:
-                    best_score, best_o_idx, best_reason = score, o_idx, reason
-
-            if best_o_idx is not None:
-                used_ocr_indices.add(best_o_idx)
-                matched_member_indices.add(m_idx)
-                auto_corrected_logs.append(f"`{ocr_lines[best_o_idx]}` → **{nick}** ({best_reason})")
-
-        missing_in_game = [f"**{row['닉네임']}** ({row.get('전형', '-')})" for m_idx, row in df_members.iterrows() if m_idx not in matched_member_indices]
-        unregistered_in_sheet = [ocr_lines[o_idx] for o_idx in range(len(ocr_lines)) if o_idx not in used_ocr_indices and ocr_lines_clean[o_idx]]
+                if fuzzy_found and best_line:
+                    auto_corrected_logs.append(f"`{best_line}` → **{nick}**")
+            
+            if not exact_found and not fuzzy_found:
+                missing_in_game.append(f"**{nick}** ({row.get('전형', '-')})")
+        
+        # 2. 캡처에는 있는데 시트에는 없는 사람
+        unregistered_in_sheet = []
+        for line, line_c in zip(ocr_lines, ocr_lines_clean):
+            if not line_c:
+                continue
+            matched = False
+            for nick_c in known_nicks_clean:
+                if nick_c in line_c or line_c in nick_c:
+                    matched = True
+                    break
+                ratio = SequenceMatcher(None, nick_c, line_c).ratio()
+                if (len(nick_c) <= 2 and ratio >= 0.5) or (len(nick_c) >= 3 and ratio >= 0.6):
+                    matched = True
+                    break
+                    
+            if not matched:
+                unregistered_in_sheet.append(line)
 
         st.divider()
         col1, col2 = st.columns(2)
         with col1:
             st.error(f"🚨 게임에 없음 ({len(missing_in_game)}명)")
             st.caption("무단 탈퇴 또는 미가입")
-            for item in missing_in_game: st.write(f"- {item}")
-            if not missing_in_game: st.success("누락 인원 없음")
+            if missing_in_game:
+                for item in missing_in_game:
+                    st.write(f"- {item}")
+            else:
+                st.success("누락 인원 없음")
 
         with col2:
             st.warning(f"❓ 명단에 없음 ({len(unregistered_in_sheet)}건)")
             st.caption("미등록 또는 완전히 잘못 읽힌 글자")
-            for item in unregistered_in_sheet: st.write(f"- {item}")
-            if not unregistered_in_sheet: st.success("미등록 인원 없음")
+            if unregistered_in_sheet:
+                for item in unregistered_in_sheet:
+                    st.write(f"- {item}")
+            else:
+                st.success("미등록 인원 없음")
 
         if auto_corrected_logs:
             with st.expander(f"✨ 자동 오타 보정 내역 ({len(auto_corrected_logs)}건)", expanded=True):
-                for log in auto_corrected_logs: st.write(f"- {log}")
+                for log in auto_corrected_logs:
+                    st.write(f"- {log}")
 
-# --- TAB 2: 명단 관리 ---
+# --- TAB 2, TAB 3은 기존과 동일 ---
 with tab2:
     st.subheader(f"전체 클랜원 ({len(df_members)}명)")
     action = st.radio("작업 선택", ["➕ 신규 가입", "✏️ 닉네임 변경", "➖ 탈퇴 처리"], horizontal=True)
@@ -302,7 +297,6 @@ with tab2:
     else:
         st.dataframe(df_members[df_members["전형"] == filter_type], use_container_width=True, hide_index=True)
 
-# --- TAB 3: 변경 이력 ---
 with tab3:
     st.subheader("명단 변동 기록")
     raw_history = history_ws.get_all_values()
