@@ -2,5 +2,6 @@ streamlit
 gspread
 google-auth
 pandas
-pytesseract
 Pillow
+pytesseract
+google-generativeai
