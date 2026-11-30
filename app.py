@@ -15,7 +15,7 @@ def get_kst_now():
     kst = timezone(timedelta(hours=9))
     return datetime.now(kst).strftime("%Y-%m-%d %H:%M")
 
-# [2] 구글 시트 연결 (캐싱으로 속도 최적화)
+# [2] 구글 시트 연결
 @st.cache_resource
 def init_connection():
     scopes = [
@@ -28,9 +28,11 @@ def init_connection():
 
 def get_sheets():
     client = init_connection()
-    # secrets에 시트 이름이 없으면 기본값 '좀비고_클랜명단' 사용
-    sheet_name = st.secrets.get("sheet_name", "좀비고_클랜명단")
-    spreadsheet = client.open(sheet_name)
+    if "sheet_url" in st.secrets and st.secrets["sheet_url"].strip():
+        spreadsheet = client.open_by_url(st.secrets["sheet_url"].strip())
+    else:
+        sheet_name = st.secrets.get("sheet_name", "좀비고_클랜명단")
+        spreadsheet = client.open(sheet_name)
     return spreadsheet.worksheet("현재명단"), spreadsheet.worksheet("변경이력")
 
 # [3] 간부 전용 보안 (비밀번호)
@@ -50,16 +52,18 @@ if not st.session_state["authenticated"]:
             st.error("비밀번호가 일치하지 않습니다.")
     st.stop()
 
-# [4] 데이터 불러오기 (오류 방지 포함)
+# [4] 데이터 불러오기 (빈 열 오류 방지 방식)
 try:
     member_ws, history_ws = get_sheets()
-    raw_members = member_ws.get_all_records()
-    df_members = pd.DataFrame(raw_members)
+    raw_members = member_ws.get_all_values()
     
-    # 닉네임 공백 제거 및 빈 데이터 필터링
-    if not df_members.empty and "닉네임" in df_members.columns:
-        df_members["닉네임"] = df_members["닉네임"].astype(str).str.strip()
-        df_members = df_members[df_members["닉네임"] != ""]
+    if len(raw_members) > 1:
+        member_rows = [
+            [row[0].strip(), row[1].strip() if len(row) > 1 else ""]
+            for row in raw_members[1:]
+            if len(row) > 0 and row[0].strip() != ""
+        ]
+        df_members = pd.DataFrame(member_rows, columns=["닉네임", "전형"])
     else:
         df_members = pd.DataFrame(columns=["닉네임", "전형"])
 except Exception as e:
@@ -84,11 +88,9 @@ with tab1:
                 extracted_lines = []
                 for file in uploaded_files:
                     img = Image.open(file)
-                    # 한국어+영어 복합 인식
                     text = pytesseract.image_to_string(img, lang="kor+eng")
                     for line in text.splitlines():
                         cleaned = line.strip()
-                        # 두 글자 이상인 줄만 유효한 닉네임 후보로 간주
                         if len(cleaned) >= 2:
                             extracted_lines.append(cleaned)
                 
@@ -100,7 +102,6 @@ with tab1:
                 "인식 결과", value=st.session_state["ocr_result"], height=150
             )
 
-        # 공백 및 특수문자 제거 후 빡빡하게 대조 (인식률 보완용)
         def clean_for_match(text):
             return re.sub(r'[^가-힣a-zA-Z0-9]', '', text)
 
@@ -108,18 +109,15 @@ with tab1:
         ocr_lines = [line.strip() for line in edited_ocr.splitlines() if len(line.strip()) >= 2]
         known_nicks = df_members["닉네임"].tolist()
         
-        # 1. 시트에는 있는데 캡처에는 없는 사람 (탈퇴/미가입 의심)
         missing_in_game = []
         for _, row in df_members.iterrows():
             nick = row["닉네임"]
             if clean_for_match(nick) not in ocr_no_space:
                 missing_in_game.append(f"**{nick}** ({row.get('전형', '-')})")
         
-        # 2. 캡처에는 있는데 시트에는 없는 사람 (미등록/닉변 의심)
         unregistered_in_sheet = []
         for line in ocr_lines:
             line_clean = clean_for_match(line)
-            # 게임 내 UI 텍스트(예: '클랜원', '접속중')가 걸러지지 않았을 수 있으므로 대조
             if not any(clean_for_match(nick) in line_clean for nick in known_nicks):
                 unregistered_in_sheet.append(line)
 
@@ -211,10 +209,21 @@ with tab2:
 # --- TAB 3: 변경 이력 ---
 with tab3:
     st.subheader("명단 변동 기록")
-    raw_history = history_ws.get_all_records()
-    if raw_history:
-        df_history = pd.DataFrame(raw_history)
-        # 최신 기록이 위로 오도록 역순 정렬
-        st.dataframe(df_history.iloc[::-1], use_container_width=True, hide_index=True)
+    raw_history = history_ws.get_all_values()
+    if len(raw_history) > 1:
+        history_rows = [
+            [
+                row[0].strip() if len(row) > 0 else "",
+                row[1].strip() if len(row) > 1 else "",
+                row[2].strip() if len(row) > 2 else "",
+            ]
+            for row in raw_history[1:]
+            if any(cell.strip() for cell in row[:3])
+        ]
+        if history_rows:
+            df_history = pd.DataFrame(history_rows, columns=["변경 일시", "닉네임", "변동 내용"])
+            st.dataframe(df_history.iloc[::-1], use_container_width=True, hide_index=True)
+        else:
+            st.info("아직 변동 기록이 없습니다.")
     else:
         st.info("아직 변동 기록이 없습니다.")
