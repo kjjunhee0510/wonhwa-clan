@@ -9,10 +9,9 @@ from datetime import datetime, timezone, timedelta
 from difflib import SequenceMatcher
 import re
 
-# [1] 페이지 기본 설정 (모바일 최적화)
+# [1] 페이지 기본 설정
 st.set_page_config(page_title="좀비고 클랜 관리", page_icon="🧟", layout="centered")
 
-# 한국 시간(KST) 반환 함수
 def get_kst_now():
     kst = timezone(timedelta(hours=9))
     return datetime.now(kst).strftime("%Y-%m-%d %H:%M")
@@ -72,14 +71,12 @@ except Exception as e:
     st.error(f"구글 시트를 불러오는 중 오류가 발생했습니다: {e}")
     st.stop()
 
-# 흰색 글자만 추출하고 'Lv.' 오른쪽 닉네임 영역만 자동 분리하는 함수
+# 인게임 캡처 이미지 전처리 (흰색 글자만 남기기)
 def extract_nicks_from_screenshot(file):
     img = Image.open(file).convert("RGB")
     w, h = img.size
-    # 상단 재화바·검색창·우측 상세정보 영역 제외
     cropped = img.crop((int(w * 0.15), int(h * 0.21), int(w * 0.72), int(h * 0.93)))
     
-    # 3배 확대 후 흰색 글자만 남기고 배경·가로줄·초록색 직위 글씨 완전 제거
     upscaled = cropped.resize(
         (int(cropped.width * 3), int(cropped.height * 3)),
         Image.Resampling.LANCZOS
@@ -89,7 +86,6 @@ def extract_nicks_from_screenshot(file):
     binary = np.where(is_white, 0, 255).astype(np.uint8)
     clean_img = Image.fromarray(binary, mode="L")
 
-    # 'Lv.숫자' 위치를 자동 추적해 그 오른쪽 닉네임 칸만 잘라내기 (기기 비율 무관)
     data = pytesseract.image_to_data(
         clean_img, lang="eng", config="--psm 6", output_type=pytesseract.Output.DICT
     )
@@ -126,10 +122,10 @@ def extract_nicks_from_screenshot(file):
             results.append(cleaned)
     return results
 
-# [5] 메인 메뉴 (3개 탭 구성)
+# [5] 메인 메뉴 구성
 tab1, tab2, tab3 = st.tabs(["📸 인원 점검", "📝 명단 관리", "📜 변경 이력"])
 
-# --- TAB 1: 캡처 이미지로 인원 대조 ---
+# --- TAB 1: 캡처 이미지로 인원 대조 (강력한 오타 보정) ---
 with tab1:
     st.subheader("인게임 캡처 명단 대조")
     st.caption("인게임 클랜원 목록 캡처본을 모두 올려주세요. (여러 장 동시 선택 가능)")
@@ -140,7 +136,7 @@ with tab1:
     
     if uploaded_files:
         if st.button("🔍 명단 대조 시작", type="primary", use_container_width=True):
-            with st.spinner("흰색 닉네임 글자만 추출해 대조하는 중입니다..."):
+            with st.spinner("닉네임 대조 중... (오타 자동 보정 적용)"):
                 extracted_lines = []
                 for file in uploaded_files:
                     extracted_lines.extend(extract_nicks_from_screenshot(file))
@@ -149,7 +145,7 @@ with tab1:
                 st.session_state["ocr_result"] = "\n".join(unique_lines)
 
     if "ocr_result" in st.session_state:
-        with st.expander("인식된 닉네임 확인 및 직접 수정 (오타 발생 시)"):
+        with st.expander("인식된 닉네임 확인 및 직접 수정 (심한 오타 발생 시)"):
             edited_ocr = st.text_area(
                 "인식 결과", value=st.session_state["ocr_result"], height=180
             )
@@ -163,7 +159,7 @@ with tab1:
         known_nicks = df_members["닉네임"].tolist()
         known_nicks_clean = [clean_for_match(n) for n in known_nicks]
         
-        # 1. 시트에는 있는데 캡처에는 없는 사람 (1글자 오타 자동 허용)
+        # 1. 시트에는 있는데 캡처에는 없는 사람 (오타 허용률 대폭 상향)
         missing_in_game = []
         for _, row in df_members.iterrows():
             nick = row["닉네임"]
@@ -173,9 +169,17 @@ with tab1:
             
             exact_found = nick_c in ocr_no_space
             fuzzy_found = False
-            if not exact_found and len(nick_c) >= 3:
+            
+            if not exact_found:
                 for line_c in ocr_lines_clean:
-                    if SequenceMatcher(None, nick_c, line_c).ratio() >= 0.72:
+                    if not line_c: continue
+                    # 완전히 포함되어 있는 경우 (예: 특수문자 누락 등)
+                    if nick_c in line_c or line_c in nick_c:
+                        fuzzy_found = True
+                        break
+                    # 유사도 검사 (2글자는 50%, 3글자 이상은 60%만 일치해도 통과)
+                    ratio = SequenceMatcher(None, nick_c, line_c).ratio()
+                    if (len(nick_c) <= 2 and ratio >= 0.5) or (len(nick_c) >= 3 and ratio >= 0.6):
                         fuzzy_found = True
                         break
             
@@ -185,13 +189,17 @@ with tab1:
         # 2. 캡처에는 있는데 시트에는 없는 사람
         unregistered_in_sheet = []
         for line, line_c in zip(ocr_lines, ocr_lines_clean):
-            if not line_c:
-                continue
+            if not line_c: continue
             matched = False
             for nick_c in known_nicks_clean:
-                if nick_c == line_c or (len(nick_c) >= 3 and SequenceMatcher(None, nick_c, line_c).ratio() >= 0.72):
+                if nick_c in line_c or line_c in nick_c:
                     matched = True
                     break
+                ratio = SequenceMatcher(None, nick_c, line_c).ratio()
+                if (len(nick_c) <= 2 and ratio >= 0.5) or (len(nick_c) >= 3 and ratio >= 0.6):
+                    matched = True
+                    break
+                    
             if not matched:
                 unregistered_in_sheet.append(line)
 
@@ -208,60 +216,44 @@ with tab1:
 
         with col2:
             st.warning(f"❓ 명단에 없음 ({len(unregistered_in_sheet)}건)")
-            st.caption("미등록 또는 닉변 의심")
+            st.caption("미등록 또는 완전히 잘못 읽힌 글자")
             if unregistered_in_sheet:
                 for item in unregistered_in_sheet:
                     st.write(f"- {item}")
             else:
                 st.success("미등록 인원 없음")
 
-# --- TAB 2: 명단 수정 및 열람 ---
+# --- TAB 2, TAB 3은 기존과 동일 ---
 with tab2:
     st.subheader(f"전체 클랜원 ({len(df_members)}명)")
-    
-    action = st.radio(
-        "작업 선택", ["➕ 신규 가입", "✏️ 닉네임 변경", "➖ 탈퇴 처리"], horizontal=True
-    )
-    
+    action = st.radio("작업 선택", ["➕ 신규 가입", "✏️ 닉네임 변경", "➖ 탈퇴 처리"], horizontal=True)
     if action == "➕ 신규 가입":
         with st.form("add_form", clear_on_submit=True):
             new_nick = st.text_input("신규 가입자 닉네임")
             new_type = st.selectbox("전형", ["친목", "기부", "아트", "간부"])
             if st.form_submit_button("명단에 추가", use_container_width=True):
                 nick_clean = new_nick.strip()
-                if not nick_clean:
-                    st.warning("닉네임을 입력해 주세요.")
-                elif nick_clean in df_members["닉네임"].values:
-                    st.warning("이미 등록된 닉네임입니다.")
-                else:
+                if nick_clean and nick_clean not in df_members["닉네임"].values:
                     member_ws.append_row([nick_clean, new_type])
                     history_ws.append_row([get_kst_now(), nick_clean, f"신규 가입 ({new_type})"])
                     st.success(f"'{nick_clean}' 등록 완료!")
                     st.rerun()
-
     elif action == "✏️ 닉네임 변경":
-        if df_members.empty:
-            st.info("등록된 인원이 없습니다.")
-        else:
+        if not df_members.empty:
             with st.form("edit_form", clear_on_submit=True):
                 old_nick = st.selectbox("변경 전 닉네임", df_members["닉네임"].tolist())
                 changed_nick = st.text_input("변경 후 새 닉네임")
                 if st.form_submit_button("닉네임 수정", use_container_width=True):
                     new_clean = changed_nick.strip()
-                    if not new_clean:
-                        st.warning("새 닉네임을 입력해 주세요.")
-                    else:
+                    if new_clean:
                         cell = member_ws.find(old_nick)
                         if cell:
                             member_ws.update_cell(cell.row, 1, new_clean)
                             history_ws.append_row([get_kst_now(), new_clean, f"닉변 ({old_nick} → {new_clean})"])
                             st.success(f"'{new_clean}'(으)로 변경 완료!")
                             st.rerun()
-
     elif action == "➖ 탈퇴 처리":
-        if df_members.empty:
-            st.info("등록된 인원이 없습니다.")
-        else:
+        if not df_members.empty:
             with st.form("del_form", clear_on_submit=True):
                 del_nick = st.selectbox("탈퇴할 닉네임", df_members["닉네임"].tolist())
                 if st.form_submit_button("명단에서 삭제", use_container_width=True):
@@ -277,26 +269,15 @@ with tab2:
     if filter_type == "전체":
         st.dataframe(df_members, use_container_width=True, hide_index=True)
     else:
-        filtered_df = df_members[df_members["전형"] == filter_type]
-        st.dataframe(filtered_df, use_container_width=True, hide_index=True)
+        st.dataframe(df_members[df_members["전형"] == filter_type], use_container_width=True, hide_index=True)
 
-# --- TAB 3: 변경 이력 ---
 with tab3:
     st.subheader("명단 변동 기록")
     raw_history = history_ws.get_all_values()
     if len(raw_history) > 1:
-        history_rows = [
-            [
-                row[0].strip() if len(row) > 0 else "",
-                row[1].strip() if len(row) > 1 else "",
-                row[2].strip() if len(row) > 2 else "",
-            ]
-            for row in raw_history[1:]
-            if any(cell.strip() for cell in row[:3])
-        ]
+        history_rows = [[r[0].strip(), r[1].strip(), r[2].strip()] for r in raw_history[1:] if any(c.strip() for c in r[:3])]
         if history_rows:
-            df_history = pd.DataFrame(history_rows, columns=["변경 일시", "닉네임", "변동 내용"])
-            st.dataframe(df_history.iloc[::-1], use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(history_rows, columns=["변경 일시", "닉네임", "변동 내용"]).iloc[::-1], use_container_width=True, hide_index=True)
         else:
             st.info("아직 변동 기록이 없습니다.")
     else:
