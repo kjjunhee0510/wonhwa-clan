@@ -146,7 +146,6 @@ with tab1:
 
     if "ocr_result" in st.session_state:
         with st.expander("인식된 닉네임 확인 및 직접 수정 (심한 오타 발생 시)", expanded=True):
-            # st.form을 사용하여 텍스트 수정 후 명시적으로 버튼을 눌러야만 적용되도록 변경
             with st.form("ocr_edit_form"):
                 new_ocr_text = st.text_area(
                     "아래 인식 결과를 직접 수정한 뒤 '적용' 버튼을 누르세요.", 
@@ -157,81 +156,73 @@ with tab1:
                     st.session_state["ocr_result"] = new_ocr_text
                     st.rerun()
 
-        # 대조 로직은 session_state에 저장된 최종 텍스트로 수행
         final_ocr_text = st.session_state["ocr_result"]
 
         def clean_for_match(text):
             return re.sub(r'[^가-힣ㄱ-ㅎㅏ-ㅣa-zA-Z0-9]', '', text).lower()
 
-        ocr_no_space = clean_for_match(final_ocr_text)
         ocr_lines = [line.strip() for line in final_ocr_text.splitlines() if line.strip()]
         ocr_lines_clean = [clean_for_match(line) for line in ocr_lines]
-        known_nicks = df_members["닉네임"].tolist()
-        known_nicks_clean = [clean_for_match(n) for n in known_nicks]
         
-        # 1. 시트에는 있는데 캡처에는 없는 사람
         missing_in_game = []
         auto_corrected_logs = []
+        used_ocr_indices = set() # 이미 매칭된 인식 텍스트의 인덱스를 저장 (중복 방지)
 
+        # 1. 시트 명단을 기준으로 캡처된 명단에서 일치하는 항목 찾기
         for _, row in df_members.iterrows():
             nick = row["닉네임"]
             nick_c = clean_for_match(nick)
             if not nick_c:
                 continue
             
-            exact_found = nick_c in ocr_no_space
-            fuzzy_found = False
+            match_found = False
             
-            if exact_found:
-                # 띄어쓰기만 다르게 읽힌 경우는 보정 내역에서 제외
-                if not any(line_c == nick_c for line_c in ocr_lines_clean):
-                    for line, line_c in zip(ocr_lines, ocr_lines_clean):
-                        if line_c and (nick_c in line_c or line_c in nick_c):
-                            auto_corrected_logs.append(f"`{line}` → **{nick}**")
-                            break
-            else:
-                best_line = None
-                best_score = 0.0
-                for line, line_c in zip(ocr_lines, ocr_lines_clean):
-                    if not line_c:
-                        continue
-                    # 완전히 포함되어 있는 경우 (예: 특수문자 누락 등)
-                    if nick_c in line_c or line_c in nick_c:
-                        fuzzy_found = True
-                        if 1.0 > best_score:
-                            best_score = 1.0
-                            best_line = line
-                    else:
-                        # 유사도 검사
-                        ratio = SequenceMatcher(None, nick_c, line_c).ratio()
-                        if (len(nick_c) <= 2 and ratio >= 0.5) or (len(nick_c) >= 3 and ratio >= 0.6):
-                            fuzzy_found = True
-                            if ratio > best_score:
-                                best_score = ratio
-                                best_line = line
+            # 1단계: 완벽하게 일치하는 닉네임 먼저 찾기
+            for i, line_c in enumerate(ocr_lines_clean):
+                if i not in used_ocr_indices and line_c == nick_c:
+                    used_ocr_indices.add(i)
+                    match_found = True
+                    break
+            
+            if match_found:
+                continue
+                
+            # 2단계: 완전히 포함되는 경우 찾기 (띄어쓰기, 특수문자 누락 등)
+            for i, line_c in enumerate(ocr_lines_clean):
+                if i not in used_ocr_indices and line_c and (nick_c in line_c or line_c in nick_c):
+                    used_ocr_indices.add(i)
+                    auto_corrected_logs.append(f"`{ocr_lines[i]}` → **{nick}**")
+                    match_found = True
+                    break
+            
+            if match_found:
+                continue
 
-                if fuzzy_found and best_line:
-                    auto_corrected_logs.append(f"`{best_line}` → **{nick}**")
+            # 3단계: 유사도 검사 (심한 오타 보정)
+            best_idx = -1
+            best_score = 0.0
+            for i, line_c in enumerate(ocr_lines_clean):
+                if i not in used_ocr_indices and line_c:
+                    ratio = SequenceMatcher(None, nick_c, line_c).ratio()
+                    if (len(nick_c) <= 2 and ratio >= 0.5) or (len(nick_c) >= 3 and ratio >= 0.6):
+                        if ratio > best_score:
+                            best_score = ratio
+                            best_idx = i
             
-            if not exact_found and not fuzzy_found:
-                missing_in_game.append(f"**{nick}** ({row.get('전형', '-')})")
+            if best_idx != -1:
+                used_ocr_indices.add(best_idx)
+                auto_corrected_logs.append(f"`{ocr_lines[best_idx]}` → **{nick}**")
+                match_found = True
+                continue
+                
+            # 4단계: 매칭되는 것을 끝까지 못 찾으면 게임에 누락된 것으로 간주
+            missing_in_game.append(f"**{nick}** ({row.get('전형', '-')})")
         
         # 2. 캡처에는 있는데 시트에는 없는 사람
+        # 시트 명단과 매칭되지 않고 남은(used_ocr_indices에 들어가지 않은) 인식 결과들만 추출
         unregistered_in_sheet = []
-        for line, line_c in zip(ocr_lines, ocr_lines_clean):
-            if not line_c:
-                continue
-            matched = False
-            for nick_c in known_nicks_clean:
-                if nick_c in line_c or line_c in nick_c:
-                    matched = True
-                    break
-                ratio = SequenceMatcher(None, nick_c, line_c).ratio()
-                if (len(nick_c) <= 2 and ratio >= 0.5) or (len(nick_c) >= 3 and ratio >= 0.6):
-                    matched = True
-                    break
-                    
-            if not matched:
+        for i, line in enumerate(ocr_lines):
+            if i not in used_ocr_indices and clean_for_match(line):
                 unregistered_in_sheet.append(line)
 
         st.divider()
