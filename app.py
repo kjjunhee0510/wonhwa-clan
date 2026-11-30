@@ -2,7 +2,7 @@ import streamlit as st
 import gspread
 from google.oauth2.service_account import Credentials
 import pandas as pd
-from PIL import Image
+from PIL import Image, ImageOps, ImageEnhance
 import pytesseract
 from datetime import datetime, timezone, timedelta
 import re
@@ -52,7 +52,7 @@ if not st.session_state["authenticated"]:
             st.error("비밀번호가 일치하지 않습니다.")
     st.stop()
 
-# [4] 데이터 불러오기 (빈 열 오류 방지 방식)
+# [4] 데이터 불러오기
 try:
     member_ws, history_ws = get_sheets()
     raw_members = member_ws.get_all_values()
@@ -70,13 +70,28 @@ except Exception as e:
     st.error(f"구글 시트를 불러오는 중 오류가 발생했습니다: {e}")
     st.stop()
 
+# 인게임 캡처 이미지 전처리 함수 (명단 영역 자르기 + 흑백 반전 + 확대)
+def preprocess_clan_screenshot(file):
+    img = Image.open(file).convert("RGB")
+    w, h = img.size
+    # 클랜원 명단 영역만 추출 (주변 메뉴 및 상세정보 창 제외)
+    cropped = img.crop((int(w * 0.24), int(h * 0.22), int(w * 0.65), int(h * 0.92)))
+    gray = ImageOps.grayscale(cropped)
+    inverted = ImageOps.invert(gray)
+    contrasted = ImageEnhance.Contrast(inverted).enhance(2.0)
+    upscaled = contrasted.resize(
+        (int(contrasted.width * 2.5), int(contrasted.height * 2.5)),
+        Image.Resampling.LANCZOS
+    )
+    return upscaled
+
 # [5] 메인 메뉴 (3개 탭 구성)
 tab1, tab2, tab3 = st.tabs(["📸 인원 점검", "📝 명단 관리", "📜 변경 이력"])
 
 # --- TAB 1: 캡처 이미지로 인원 대조 ---
 with tab1:
     st.subheader("인게임 캡처 명단 대조")
-    st.caption("인게임 클랜원 목록 캡처본을 모두 올려주세요. (여러 장 가능)")
+    st.caption("인게임 클랜원 목록 캡처본을 모두 올려주세요. (여러 장 동시 선택 가능)")
     
     uploaded_files = st.file_uploader(
         "이미지 업로드", type=["png", "jpg", "jpeg"], accept_multiple_files=True
@@ -84,41 +99,55 @@ with tab1:
     
     if uploaded_files:
         if st.button("🔍 명단 대조 시작", type="primary", use_container_width=True):
-            with st.spinner("이미지에서 닉네임을 추출하고 있습니다..."):
+            with st.spinner("캡처 화면에서 닉네임만 골라내는 중입니다..."):
                 extracted_lines = []
                 for file in uploaded_files:
-                    img = Image.open(file)
-                    text = pytesseract.image_to_string(img, lang="kor+eng")
+                    processed_img = preprocess_clan_screenshot(file)
+                    text = pytesseract.image_to_string(
+                        processed_img, lang="kor+eng", config="--psm 6"
+                    )
                     for line in text.splitlines():
                         cleaned = line.strip()
-                        if len(cleaned) >= 2:
+                        # 앞부분의 직위(클랜장/부클랜장/클랜원)와 레벨(Lv.숫자) 자동 제거
+                        cleaned = re.sub(r'^.{0,6}[Ll][Vv]\.?\s*\d+\s*', '', cleaned).strip()
+                        
+                        if cleaned in ["클랜원", "클랜장", "부클랜장", "직위 순", "직위순", "클랜원 검색"]:
+                            continue
+                        if re.fullmatch(r'[Ll][Vv]\.?\s*\d+', cleaned):
+                            continue
+                        # 한글/영문/숫자가 1글자 이상 포함된 닉네임만 추출
+                        if len(re.sub(r'[^가-힣a-zA-Z0-9]', '', cleaned)) >= 1:
                             extracted_lines.append(cleaned)
                 
-                st.session_state["ocr_result"] = "\n".join(extracted_lines)
+                # 여러 장 캡처 시 겹치는 닉네임 중복 제거
+                unique_lines = list(dict.fromkeys(extracted_lines))
+                st.session_state["ocr_result"] = "\n".join(unique_lines)
 
     if "ocr_result" in st.session_state:
-        with st.expander("인식된 글자 데이터 확인 및 직접 수정 (오타 발생 시)"):
+        with st.expander("인식된 닉네임 확인 및 직접 수정 (오타 발생 시)"):
             edited_ocr = st.text_area(
-                "인식 결과", value=st.session_state["ocr_result"], height=150
+                "인식 결과", value=st.session_state["ocr_result"], height=180
             )
 
         def clean_for_match(text):
             return re.sub(r'[^가-힣a-zA-Z0-9]', '', text)
 
         ocr_no_space = clean_for_match(edited_ocr)
-        ocr_lines = [line.strip() for line in edited_ocr.splitlines() if len(line.strip()) >= 2]
+        ocr_lines = [line.strip() for line in edited_ocr.splitlines() if line.strip()]
         known_nicks = df_members["닉네임"].tolist()
         
+        # 1. 시트에는 있는데 캡처에는 없는 사람
         missing_in_game = []
         for _, row in df_members.iterrows():
             nick = row["닉네임"]
             if clean_for_match(nick) not in ocr_no_space:
                 missing_in_game.append(f"**{nick}** ({row.get('전형', '-')})")
         
+        # 2. 캡처에는 있는데 시트에는 없는 사람
         unregistered_in_sheet = []
         for line in ocr_lines:
             line_clean = clean_for_match(line)
-            if not any(clean_for_match(nick) in line_clean for nick in known_nicks):
+            if line_clean and not any(clean_for_match(nick) == line_clean for nick in known_nicks):
                 unregistered_in_sheet.append(line)
 
         st.divider()
@@ -134,7 +163,7 @@ with tab1:
 
         with col2:
             st.warning(f"❓ 명단에 없음 ({len(unregistered_in_sheet)}건)")
-            st.caption("미등록 또는 닉변 (UI 글자 포함)")
+            st.caption("미등록 또는 닉변 의심")
             if unregistered_in_sheet:
                 for item in unregistered_in_sheet:
                     st.write(f"- {item}")
