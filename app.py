@@ -10,7 +10,7 @@ from difflib import SequenceMatcher
 import re
 
 # [1] 페이지 기본 설정
-st.set_page_config(page_title="좀비고 클랜 관리", page_icon="🧟", layout="centered")
+st.set_page_config(page_title="원화 클랜원 관리", page_icon="🌸", layout="centered")
 
 def get_kst_now():
     kst = timezone(timedelta(hours=9))
@@ -40,7 +40,7 @@ def get_sheets():
 if "authenticated" not in st.session_state:
     st.session_state["authenticated"] = False
 
-st.title("🧟 좀비고 클랜 관리 시스템")
+st.title("🌸 원화 클랜원 관리 시스템")
 
 if not st.session_state["authenticated"]:
     st.info("클랜 간부 전용 페이지입니다. 비밀번호를 입력해 주세요.")
