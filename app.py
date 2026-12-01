@@ -71,6 +71,56 @@ except Exception as e:
     st.error(f"구글 시트를 불러오는 중 오류가 발생했습니다: {e}")
     st.stop()
 
+# 한글 자모 분리 및 영문/숫자 시각 모양 변환 함수
+CHO_LIST = ['ㄱ','ㄲ','ㄴ','ㄷ','ㄸ','ㄹ','ㅁ','ㅂ','ㅃ','ㅅ','ㅆ','ㅇ','ㅈ','ㅉ','ㅊ','ㅋ','ㅌ','ㅍ','ㅎ']
+JUNG_LIST = ['ㅏ','ㅐ','ㅑ','ㅒ','ㅓ','ㅔ','ㅕ','ㅖ','ㅗ','ㅘ','ㅙ','ㅚ','ㅛ','ㅜ','ㅝ','ㅞ','ㅟ','ㅠ','ㅡ','ㅢ','ㅣ']
+JONG_LIST = ['','ㄱ','ㄲ','ㄳ','ㄴ','ㄵ','ㄶ','ㄷ','ㄹ','ㄺ','ㄻ','ㄼ','ㄽ','ㄾ','ㄿ','ㅀ','ㅁ','ㅂ','ㅄ','ㅅ','ㅆ','ㅇ','ㅈ','ㅊ','ㅋ','ㅌ','ㅍ','ㅎ']
+
+JAMO_SIMILAR_MAP = {
+    'ㅐ': 'ㅏ', 'ㅒ': 'ㅏ', 'ㅑ': 'ㅏ',
+    'ㅔ': 'ㅓ', 'ㅖ': 'ㅓ', 'ㅕ': 'ㅓ',
+    'ㅛ': 'ㅗ', 'ㅠ': 'ㅜ',
+    'ㄲ': 'ㄱ', 'ㄸ': 'ㄷ', 'ㅃ': 'ㅂ', 'ㅆ': 'ㅅ', 'ㅉ': 'ㅈ',
+}
+
+ENG_NUM_TO_JAMO = {
+    '0': 'ㅇ', 'o': 'ㅇ', 'd': 'ㅇ', 'g': 'ㅇ', 'q': 'ㅇ',
+    '1': 'ㅣ', 'l': 'ㅣ', 'i': 'ㅣ',
+    '2': 'ㄹ', 'z': 'ㄹ',
+    '3': 'ㅌ', 'e': 'ㅌ', 't': 'ㅌ',
+    '4': 'ㅏ', 'a': 'ㅏ',
+    '5': 'ㄷ',
+    '6': 'ㅂ', 'b': 'ㅂ', '8': 'ㅂ', 'u': 'ㅂ',
+    '7': 'ㄱ', 'r': 'ㄱ',
+    '9': 'ㅇ',
+    'h': 'ㅎ', 'f': 'ㅎ',
+    'm': 'ㅁ',
+    'n': 'ㄴ',
+    's': 'ㅅ', 'v': 'ㅅ',
+    'p': 'ㅍ',
+    'k': 'ㅋ',
+}
+
+def to_jamo_visual(text):
+    result = []
+    for ch in text.lower():
+        code = ord(ch)
+        if 0xAC00 <= code <= 0xD7A3:
+            offset = code - 0xAC00
+            cho = CHO_LIST[offset // 588]
+            jung = JUNG_LIST[(offset % 588) // 28]
+            jong = JONG_LIST[offset % 28]
+            for j in (cho, jung, jong):
+                if j:
+                    result.append(JAMO_SIMILAR_MAP.get(j, j))
+        elif ch in JAMO_SIMILAR_MAP:
+            result.append(JAMO_SIMILAR_MAP[ch])
+        elif ch in ENG_NUM_TO_JAMO:
+            result.append(ENG_NUM_TO_JAMO[ch])
+        else:
+            result.append(ch)
+    return "".join(result)
+
 # 인게임 캡처 이미지 전처리 (흰색 글자만 남기기)
 def extract_nicks_from_screenshot(file):
     img = Image.open(file).convert("RGB")
@@ -136,7 +186,7 @@ with tab1:
     
     if uploaded_files:
         if st.button("🔍 명단 대조 시작", type="primary", use_container_width=True):
-            with st.spinner("닉네임 대조 중... (오타 자동 보정 적용)"):
+            with st.spinner("닉네임 대조 중... (한글 자모·모양 자동 보정 적용)"):
                 extracted_lines = []
                 for file in uploaded_files:
                     extracted_lines.extend(extract_nicks_from_screenshot(file))
@@ -163,6 +213,7 @@ with tab1:
 
         ocr_lines = [line.strip() for line in final_ocr_text.splitlines() if line.strip()]
         ocr_lines_clean = [clean_for_match(line) for line in ocr_lines]
+        ocr_lines_jamo = [to_jamo_visual(c) for c in ocr_lines_clean]
         
         missing_in_game = []
         auto_corrected_logs = []
@@ -174,6 +225,7 @@ with tab1:
             nick_c = clean_for_match(nick)
             if not nick_c:
                 continue
+            nick_jamo = to_jamo_visual(nick_c)
             
             match_found = False
             
@@ -198,16 +250,23 @@ with tab1:
             if match_found:
                 continue
 
-            # 3단계: 유사도 검사 (심한 오타 보정)
+            # 3단계: 한글 자모 분리 + 영문/숫자 모양 변환 정밀 유사도 검사
             best_idx = -1
             best_score = 0.0
             for i, line_c in enumerate(ocr_lines_clean):
-                if i not in used_ocr_indices and line_c:
-                    ratio = SequenceMatcher(None, nick_c, line_c).ratio()
-                    if (len(nick_c) <= 2 and ratio >= 0.5) or (len(nick_c) >= 3 and ratio >= 0.6):
-                        if ratio > best_score:
-                            best_score = ratio
-                            best_idx = i
+                if i in used_ocr_indices or not line_c:
+                    continue
+                if abs(len(nick_c) - len(line_c)) > 2:
+                    continue
+                
+                char_ratio = SequenceMatcher(None, nick_c, line_c).ratio()
+                jamo_ratio = SequenceMatcher(None, nick_jamo, ocr_lines_jamo[i]).ratio()
+                score = max(char_ratio, jamo_ratio)
+                
+                threshold = 0.65 if len(nick_c) <= 2 else 0.68
+                if score >= threshold and score > best_score:
+                    best_score = score
+                    best_idx = i
             
             if best_idx != -1:
                 used_ocr_indices.add(best_idx)
